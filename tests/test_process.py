@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import csv
+import io
 import os
+import queue
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from media_context_analysis.errors import (
     AnalysisCancelledError,
     AnalysisTimeoutError,
+    FFmpegFailedError,
     FFmpegNotFoundError,
 )
 from media_context_analysis.ffmpeg import (
@@ -114,6 +119,16 @@ def _ffmpeg_pids() -> set[int]:
                 except ValueError:
                     continue
         return pids
+    if sys.platform == "linux":
+        pids = set()
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdecimal():
+                try:
+                    if (entry / "comm").read_bytes().strip() == b"ffmpeg":
+                        pids.add(int(entry.name))
+                except OSError:
+                    continue
+        return pids
     completed = subprocess.run(
         ["ps", "-C", "ffmpeg", "-o", "pid="],
         capture_output=True,
@@ -193,19 +208,19 @@ def _call_in_thread(action: object, limit_s: float) -> BaseException | None:
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(limit_s)
+    expired = thread.is_alive()
     leaked = _ffmpeg_pids() - before
-    if thread.is_alive() or leaked:
+    if expired or leaked:
         _kill_pids(leaked)
         thread.join(2.0)
-    assert not thread.is_alive()
-    assert _ffmpeg_pids() - before == set()
+    assert not expired, "stream shutdown exceeded the test deadline"
+    assert not leaked, f"stream left FFmpeg processes running: {leaked}"
     return box.get("error")
 
 
 def test_slow_visual_callback_times_out_without_a_leftover_process() -> None:
     ffmpeg = _ffmpeg()
     seen = 0
-    started = time.monotonic()
 
     def on_frame(buffer: bytes) -> None:
         nonlocal seen
@@ -218,39 +233,34 @@ def test_slow_visual_callback_times_out_without_a_leftover_process() -> None:
             _visual_command(ffmpeg, "8"),
             frame_bytes=_FRAME_BYTES,
             on_frame=on_frame,
-            deadline=time.monotonic() + 0.5,
+            deadline=time.monotonic() + 1.0,
             cancel_event=None,
         )
 
     error = _call_in_thread(action, 2.5)
     assert isinstance(error, AnalysisTimeoutError)
     assert seen >= 2
-    assert time.monotonic() - started < 2.5
 
 
 def test_slow_visual_callback_can_be_cancelled() -> None:
     ffmpeg = _ffmpeg()
     cancel = threading.Event()
 
-    def trip() -> None:
-        time.sleep(0.3)
+    def on_frame(buffer: bytes) -> None:
         cancel.set()
-
-    threading.Thread(target=trip, daemon=True).start()
-    started = time.monotonic()
+        _pause(buffer)
 
     def action() -> None:
         stream_fixed_frames(
             _visual_command(ffmpeg, "8"),
             frame_bytes=_FRAME_BYTES,
-            on_frame=_pause,
+            on_frame=on_frame,
             deadline=None,
             cancel_event=cancel,
         )
 
     error = _call_in_thread(action, 2.5)
     assert isinstance(error, AnalysisCancelledError)
-    assert time.monotonic() - started < 2.5
 
 
 def test_slow_audio_callback_times_out_without_a_leftover_process() -> None:
@@ -529,8 +539,8 @@ def test_worker_start_failure_does_not_leak_process_or_registry(
     owned: list[subprocess.Popen[bytes]] = []
     before = set(execution._active)
 
-    def record(command: list[str]) -> subprocess.Popen[bytes]:
-        process = original(command)
+    def record(command: list[str], pass_fds: tuple[int, ...]) -> subprocess.Popen[bytes]:
+        process = original(command, pass_fds)
         owned.append(process)
         return process
 
@@ -558,7 +568,7 @@ def test_cancellation_during_probing_stages(monkeypatch: pytest.MonkeyPatch, sta
     original = execution._popen
     owned: list[subprocess.Popen[bytes]] = []
 
-    def replace(command: list[str]) -> subprocess.Popen[bytes]:
+    def replace(command: list[str], pass_fds: tuple[int, ...]) -> subprocess.Popen[bytes]:
         process = original([sys.executable, "-c", "import time;time.sleep(30)"])
         owned.append(process)
         cancel.set()
@@ -583,6 +593,130 @@ def test_run_bounded_preserves_large_stdout_and_stderr_exactly() -> None:
     assert code == 0
     assert stdout == b"o" * 2000000
     assert stderr == b"e" * 2000000
+
+
+def test_short_final_frame_is_an_error() -> None:
+    command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x'*9)"]
+    frames: list[bytes] = []
+    with pytest.raises(FFmpegFailedError, match="incomplete frame"):
+        stream_fixed_frames(
+            command, frame_bytes=8, on_frame=frames.append, deadline=None, cancel_event=None
+        )
+    assert frames == [b"x" * 8]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_error", "message"),
+    [
+        ("eof", None, ""),
+        ("short frame", FFmpegFailedError, "incomplete frame"),
+        ("missing terminal", FFmpegFailedError, "before reporting EOF"),
+        ("cancel", AnalysisCancelledError, "cancelled"),
+        ("timeout", AnalysisTimeoutError, "timed out"),
+    ],
+)
+def test_reader_completion_after_consumer_observes_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    expected_error: type[Exception] | None,
+    message: str,
+) -> None:
+    import media_context_analysis.ffmpeg as execution
+
+    start_reading = threading.Event()
+    cancel = threading.Event()
+
+    class CompletionQueue(queue.Queue[object]):
+        def get(self, block: bool = True, timeout: float | None = None) -> object:
+            if not block:
+                return super().get(block, timeout)
+            try:
+                return super().get_nowait()
+            except queue.Empty:
+                # Publish the full frame and terminal item after the timed read
+                # has seen an empty queue, but before the consumer handles it.
+                start_reading.set()
+                reader.join(timeout=5)
+                assert not reader.is_alive()
+                if outcome == "cancel":
+                    cancel.set()
+                raise
+
+    items = CompletionQueue()
+    payload = b"x" * (9 if outcome == "short frame" else 8)
+
+    def produce() -> None:
+        if start_reading.wait(timeout=5):
+            if outcome == "missing terminal":
+                items.put(payload)
+            else:
+                execution._read_frames(io.BytesIO(payload), 8, items, threading.Event())
+
+    reader = threading.Thread(target=produce, daemon=True)
+    reader.start()
+    process = Mock(spec=subprocess.Popen)
+    monkeypatch.setattr(execution, "_exited", lambda _: True)
+    frames: list[bytes] = []
+    deadline = 0.0 if outcome == "timeout" else time.monotonic() + 10
+
+    def consume() -> None:
+        execution._consume(
+            process, items, reader, deadline, cancel, frames.append, threading.Event()
+        )
+
+    if expected_error is None:
+        consume()
+    else:
+        with pytest.raises(expected_error, match=message):
+            consume()
+    assert frames == ([] if outcome in {"cancel", "timeout"} else [b"x" * 8])
+
+
+def test_child_does_not_inherit_report_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FFREPORT", "unexpected.log")
+    command = [sys.executable, "-c", "import os; assert 'FFREPORT' not in os.environ"]
+    code, _, _ = run_bounded(command, deadline=time.monotonic() + 5, cancel_event=None)
+    assert code == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux memory limit")
+def test_linux_child_inherits_a_hard_memory_limit() -> None:
+    command = [
+        sys.executable,
+        "-c",
+        "import resource; print(*resource.getrlimit(resource.RLIMIT_AS))",
+    ]
+    code, stdout, stderr = run_bounded(command, deadline=time.monotonic() + 5, cancel_event=None)
+    assert code == 0, stderr
+    soft, hard = map(int, stdout.split())
+    assert 0 < soft == hard <= 2 * 1024**3
+
+
+@pytest.mark.parametrize("pipe", ["stdout", "stderr"])
+def test_tool_capture_limit_kills_writer(monkeypatch: pytest.MonkeyPatch, pipe: str) -> None:
+    import media_context_analysis.ffmpeg as execution
+    from media_context_analysis.errors import AnalysisLimitError
+
+    monkeypatch.setattr(execution, "_CAPTURE_BYTES", 32768)
+    monkeypatch.setattr(execution, "_DIAGNOSTIC_BYTES", 32768)
+    command = [
+        sys.executable,
+        "-c",
+        f"import sys,time; sys.{pipe}.buffer.write(b'x'*131072); time.sleep(20)",
+    ]
+    before = set(execution._active)
+    with pytest.raises(AnalysisLimitError, match="byte limit"):
+        run_bounded(command, deadline=time.monotonic() + 5, cancel_event=None)
+    assert execution._active == before
+    if pipe == "stderr":
+        with pytest.raises(AnalysisLimitError, match="diagnostics"):
+            stream_chunks(
+                command,
+                on_chunk=lambda _: None,
+                deadline=time.monotonic() + 5,
+                cancel_event=None,
+            )
+        assert execution._active == before
 
 
 def test_normal_host_shutdown_cleans_up_active_process(tmp_path: object) -> None:

@@ -46,9 +46,10 @@ def test_wheel_and_sdist_install_cleanly(tmp_path: Path) -> None:
     env.pop("PYTHONPATH", None)
     probe = (
         "import media_context_analysis as package; "
-        "from media_context_analysis import AnalysisResult, analyze; "
-        "assert package.__version__ == '0.2.0'; "
-        "assert callable(analyze); "
+        "from media_context_analysis import AnalysisResult, analyze, analyze_fd; "
+        "assert package.__version__ == '0.3.0'; "
+        "assert package.SCHEMA_VERSION == '2.1.0'; "
+        "assert callable(analyze) and callable(analyze_fd); "
         "assert AnalysisResult.__name__ == 'AnalysisResult'"
     )
     _run([str(python), "-c", probe], env=env)

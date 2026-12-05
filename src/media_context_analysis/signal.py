@@ -1,7 +1,6 @@
 """Frame and audio measurements used by the frozen detector.
 
-Adapted from the narrative-context-segmentation extractor at commit
-68cc838a008ad279752bcf598e2039fcabac8be0. Raw frames and PCM are not retained.
+Only derived features are retained.
 """
 
 from __future__ import annotations

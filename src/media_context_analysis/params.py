@@ -3,9 +3,7 @@
 Levels that can be read from a video's own distributions are computed at run
 time. Nothing here is chosen by searching reference annotations.
 
-Subtitle and dialogue fields are part of the frozen parameter set so a run can
-be compared with the research export. This library does not read subtitles and
-does not apply those fields.
+Subtitle and dialogue fields preserve the parameter record for baseline comparisons.
 """
 
 from __future__ import annotations

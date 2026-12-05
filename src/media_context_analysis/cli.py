@@ -10,6 +10,7 @@ from media_context_analysis._version import __version__
 from media_context_analysis.analyze import analyze
 from media_context_analysis.errors import (
     AnalysisCancelledError,
+    AnalysisLimitError,
     AnalysisTimeoutError,
     CorruptMediaError,
     FFmpegFailedError,
@@ -92,7 +93,12 @@ def main(argv: list[str] | None = None) -> int:
             _write_stdout(payload)
     except InvalidOptionsError as exc:
         return _fail(exc, EXIT_USAGE, args.verbose)
-    except (MediaNotFoundError, UnsupportedMediaError, CorruptMediaError) as exc:
+    except (
+        MediaNotFoundError,
+        UnsupportedMediaError,
+        CorruptMediaError,
+        AnalysisLimitError,
+    ) as exc:
         return _fail(exc, EXIT_MEDIA, args.verbose)
     except (FFmpegNotFoundError, FFmpegFailedError) as exc:
         return _fail(exc, EXIT_FFMPEG, args.verbose)

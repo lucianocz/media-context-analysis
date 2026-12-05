@@ -9,6 +9,14 @@ class InvalidOptionsError(MediaContextAnalysisError):
     """``AnalysisOptions`` contains a value the analyzer cannot use."""
 
 
+class InvalidMediaHandleError(MediaContextAnalysisError):
+    """The supplied descriptor is invalid or unsupported on this platform."""
+
+
+class AnalysisLimitError(MediaContextAnalysisError):
+    """Media or tool output exceeded an analysis resource limit."""
+
+
 class MediaNotFoundError(MediaContextAnalysisError):
     """The path does not exist or is not a file."""
 

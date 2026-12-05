@@ -47,6 +47,7 @@ class Provenance:
     audio_threads: int
     visual_filter: str
     detector_params: dict[str, object]
+    audio_stream_index: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -60,6 +61,7 @@ class Provenance:
             "ffmpeg_version": self.ffmpeg_version,
             "ffprobe_version": self.ffprobe_version,
             "video_stream_index": self.video_stream_index,
+            "audio_stream_index": self.audio_stream_index,
             "video_threads": self.video_threads,
             "audio_threads": self.audio_threads,
             "visual_filter": self.visual_filter,
@@ -83,7 +85,12 @@ class Provenance:
             audio_deletes_events=False,
             ffmpeg_version=_opt_str(payload, "ffmpeg_version"),
             ffprobe_version=_opt_str(payload, "ffprobe_version"),
-            video_stream_index=_stream_index(payload),
+            video_stream_index=_stream_index(payload, "video_stream_index"),
+            audio_stream_index=(
+                None
+                if payload.get("audio_stream_index") is None
+                else _stream_index(payload, "audio_stream_index")
+            ),
             video_threads=_int(payload, "video_threads"),
             audio_threads=_int(payload, "audio_threads"),
             visual_filter=_str(payload, "visual_filter"),
@@ -526,10 +533,10 @@ def _int(payload: Mapping[str, Any], key: str) -> int:
     return value
 
 
-def _stream_index(payload: Mapping[str, Any]) -> int:
-    index = _int(payload, "video_stream_index")
+def _stream_index(payload: Mapping[str, Any], key: str) -> int:
+    index = _int(payload, key)
     if index < 0:
-        raise ValueError("video_stream_index must be non-negative")
+        raise ValueError(f"{key} must be non-negative")
     return index
 
 

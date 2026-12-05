@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "media-context-analysis"
-version = "0.2.0"
+version = "0.3.0"
 description = "Timestamped visual context events for a local video file. Returns seek times, not images."
 readme = "README.md"
 license = "MIT"
@@ -92,7 +92,6 @@ addopts = "-q -m 'not packaging and not sample'"
 markers = [
     "packaging: build a wheel and install it in a fresh environment",
     "sample: analyze the gitignored local sample when it is present",
-    "benchmark: compare with a local research checkout when MCA_RESEARCH_ROOT is set",
 ]
 
 [tool.coverage.run]

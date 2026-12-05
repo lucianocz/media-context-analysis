@@ -1,6 +1,6 @@
-# JSON schema 2.0.0
+# JSON schema 2.1.0
 
-`schema_version` is `MAJOR.MINOR.PATCH` of non-negative ASCII integers without leading zeroes. Package version `0.2.0` emits schema `2.0.0`. Readers accept another `2.x.y` document and reject a different major, a shorter string, or a pre-release suffix.
+`schema_version` is `MAJOR.MINOR.PATCH` of non-negative ASCII integers without leading zeroes. Package version `0.3.0` emits schema `2.1.0`. Readers accept another `2.x.y` document and reject a different major, a shorter string, or a pre-release suffix.
 
 `to_json()` preserves this key order, uses LF line endings, and rejects non-finite numbers. There is no wall-clock field or source-file metadata. A repeated run matches when the file bytes, the FFmpeg and FFprobe builds, the NumPy build, the platform, and the options match. `ffmpeg_version`, `ffprobe_version`, and `video_threads` follow that environment.
 
@@ -18,7 +18,7 @@ The former `media` object and `MediaMetadata` Python model are removed. Schema 1
 
 `library_name` is `media-context-analysis`. `library_version` is the package version. `detector_baseline` is the detector revision recorded for this package. `detector_note` describes timestamp and grouping behavior. `feature_version` matches the detector parameters.
 
-`subtitles_used` and `audio_deletes_events` are always false. `ffmpeg_version` and `ffprobe_version` are the first line of each tool's `-version` output, or null. `video_stream_index` is the effective FFprobe video stream index. `video_threads` is the requested video thread count. `audio_threads` is `1`. `visual_filter` is the sample filter without `showinfo`. `detector_params` is the parameter object used for the run, including unused subtitle fields.
+`subtitles_used` and `audio_deletes_events` are always false. `ffmpeg_version` and `ffprobe_version` are the first line of each tool's `-version` output, or null. `video_stream_index` is the effective FFprobe video stream index. Schema `2.1.0` adds `audio_stream_index`, the absolute FFprobe index of the decoded audio stream, or null when no audio stream was selected. A selected short track still has an index. A legacy document without the field reads as null. `video_threads` is the requested video thread count. `audio_threads` is `1`. `visual_filter` is the sample filter without `showinfo`. `detector_params` is the parameter object used for the run, including unused subtitle fields.
 
 ## timeline event
 

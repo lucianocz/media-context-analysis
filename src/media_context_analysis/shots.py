@@ -1,8 +1,6 @@
 """Shot boundaries and look-back links from the frozen detector.
 
-Adapted from narrative-context-segmentation ``segment.py`` at commit
-68cc838a008ad279752bcf598e2039fcabac8be0. Context segmentation and subtitle
-votes are not part of this library.
+The detector uses visual boundaries and look-back evidence.
 """
 
 from __future__ import annotations

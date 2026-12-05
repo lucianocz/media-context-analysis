@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -24,27 +26,46 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
 from typing import BinaryIO, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
-from media_context_analysis._process import WindowsOwnedProcess
+from media_context_analysis._input import MAX_ALLOCATION, MAX_PIXELS, MediaInput, input_args
+from media_context_analysis._process import PROCESS_MEMORY_BYTES, WindowsOwnedProcess
 from media_context_analysis.errors import (
     AnalysisCancelledError,
+    AnalysisLimitError,
     AnalysisTimeoutError,
     CorruptMediaError,
     FFmpegFailedError,
     FFmpegNotFoundError,
     UnsupportedMediaError,
 )
+from media_context_analysis.options import MAX_MEDIA_SECONDS
 from media_context_analysis.params import DetectorParams
 from media_context_analysis.signal import PcmFeatureReducer, grayscale_thumbnail, hsv_histogram
 
 AUDIO_THREADS = 1
 _POLL_S = 0.05
 _STREAM_QUEUE = 8
+_CAPTURE_BYTES = 8 * 1024**2
+_DIAGNOSTIC_BYTES = 32 * 1024**2
+_DECODE_ERRORS = re.compile(
+    r"^(?:\[[^\]\r\n]+\][ \t]*)?"
+    r"(?:\[(?:error|fatal|panic)\]|\[warning\][ \t]*File ended prematurely)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_LINUX_EXEC = (
+    "import os, resource, sys\n"
+    "limit = int(sys.argv[1])\n"
+    "soft, hard = resource.getrlimit(resource.RLIMIT_AS)\n"
+    "limit = min([limit] + [n for n in (soft, hard) if n != resource.RLIM_INFINITY])\n"
+    "resource.setrlimit(resource.RLIMIT_AS, (limit, limit))\n"
+    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
 _active: set[subprocess.Popen[bytes]] = set()
 _active_lock = threading.Lock()
 
@@ -67,10 +88,11 @@ class _StopMonitor:
         process: subprocess.Popen[bytes],
         deadline: float | None,
         cancel: threading.Event | None,
+        output_failed: threading.Event,
     ) -> None:
         self.done = threading.Event()
         self.thread = threading.Thread(
-            target=self._watch, args=(process, deadline, cancel), daemon=True
+            target=self._watch, args=(process, deadline, cancel, output_failed), daemon=True
         )
         with _active_lock:
             _active.add(process)
@@ -86,10 +108,13 @@ class _StopMonitor:
         process: subprocess.Popen[bytes],
         deadline: float | None,
         cancel: threading.Event | None,
+        output_failed: threading.Event,
     ) -> None:
         while not self.done.wait(_POLL_S):
-            if (cancel is not None and cancel.is_set()) or (
-                deadline is not None and time.monotonic() > deadline
+            if (
+                output_failed.is_set()
+                or (cancel is not None and cancel.is_set())
+                or (deadline is not None and time.monotonic() > deadline)
             ):
                 _kill(process)
                 return
@@ -131,7 +156,7 @@ def tool_version(
 
 
 def probe_file(
-    video: Path,
+    video: MediaInput | Path,
     ffprobe: str,
     *,
     deadline: float | None,
@@ -143,24 +168,29 @@ def probe_file(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-max_alloc",
+            str(MAX_ALLOCATION),
+            "-threads",
+            "1",
             "-print_format",
             "json",
             "-show_format",
             "-show_streams",
-            _input_argument(video),
+            *input_args(video, mov=True),
         ],
         deadline=deadline,
         cancel_event=cancel_event,
+        pass_fds=video.pass_fds if isinstance(video, MediaInput) else (),
     )
-    if code != 0:
+    if code != 0 or stderr:
         tail = stderr.decode("utf-8", "replace")[-2000:]
-        raise CorruptMediaError(f"ffprobe failed for {video.name}: {tail}".rstrip())
+        raise CorruptMediaError(f"ffprobe failed: {tail}".rstrip())
     try:
         payload = json.loads(stdout.decode("utf-8"))
-    except json.JSONDecodeError as exc:
-        raise CorruptMediaError(f"ffprobe returned invalid JSON for {video.name}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise CorruptMediaError("ffprobe returned invalid JSON") from exc
     if not isinstance(payload, dict):
-        raise CorruptMediaError(f"ffprobe returned unexpected JSON for {video.name}")
+        raise CorruptMediaError("ffprobe returned unexpected JSON")
     return payload
 
 
@@ -168,6 +198,7 @@ def media_streams(
     probe_data: dict[str, object],
     *,
     video_stream_index: int | None = None,
+    audio_stream_index: int | None = None,
 ) -> tuple[dict[str, object], dict[str, object] | None, int]:
     """Select the largest usable video, first audio, and subtitle count.
 
@@ -195,14 +226,22 @@ def media_streams(
                 cast(int, stream["index"]),
             ),
         )
+    if cast(int, video["width"]) * cast(int, video["height"]) > MAX_PIXELS:
+        raise AnalysisLimitError("selected video exceeds the decoded pixel limit")
     audio = next(
         (
             stream
             for stream in streams
-            if isinstance(stream, dict) and stream.get("codec_type") == "audio"
+            if isinstance(stream, dict)
+            and stream.get("codec_type") == "audio"
+            and (audio_stream_index is None or stream.get("index") == audio_stream_index)
         ),
         None,
     )
+    if audio is not None:
+        _stream_map(audio)
+    elif audio_stream_index is not None:
+        raise UnsupportedMediaError(f"audio stream index {audio_stream_index} is unavailable")
     subtitles = sum(
         1
         for stream in streams
@@ -226,7 +265,7 @@ def visual_filter(params: DetectorParams) -> str:
 
 
 def extract_visual(
-    video: Path,
+    video: MediaInput | Path,
     ffmpeg: str,
     params: DetectorParams,
     video_stream: dict[str, object],
@@ -234,34 +273,45 @@ def extract_visual(
     video_threads: int,
     deadline: float | None,
     cancel_event: threading.Event | None,
+    max_seconds: int = MAX_MEDIA_SECONDS,
+    mov: bool = False,
 ) -> dict[str, NDArray[np.floating] | NDArray[np.float32]]:
     frame_bytes = params.frame_width * params.frame_height * 3
     command = [
         ffmpeg,
         "-hide_banner",
         "-nostdin",
+        "-nostats",
         "-loglevel",
-        "info",
+        "level+info",
+        "-xerror",
+        "-max_alloc",
+        str(MAX_ALLOCATION),
+        "-filter_threads",
+        "1",
         "-threads",
         str(video_threads),
-        "-i",
-        _input_argument(video),
+        *input_args(video, mov=mov),
         "-map",
         _stream_map(video_stream),
         "-vf",
         f"{visual_filter(params)},showinfo",
         "-an",
+        "-sn",
+        "-dn",
         "-f",
         "rawvideo",
         "-pix_fmt",
         "rgb24",
-        "-",
+        "pipe:1",
     ]
     histograms: list[NDArray[np.float32]] = []
     thumbs: list[NDArray[np.float32]] = []
     luma: list[float] = []
 
     def on_frame(buffer: bytes) -> None:
+        if len(histograms) >= int(max_seconds * params.sample_fps):
+            raise AnalysisLimitError("media exceeds the sampled video frame limit")
         rgb = np.frombuffer(buffer, dtype=np.uint8).reshape(
             params.frame_height, params.frame_width, 3
         )
@@ -275,9 +325,10 @@ def extract_visual(
         on_frame=on_frame,
         deadline=deadline,
         cancel_event=cancel_event,
+        pass_fds=video.pass_fds if isinstance(video, MediaInput) else (),
     )
     text = stderr.decode("utf-8", "replace")
-    if code != 0:
+    if code != 0 or _DECODE_ERRORS.search(text):
         raise FFmpegFailedError(f"ffmpeg visual extraction failed\n{text[-2000:]}")
     times = _pts_times(text)
     if len(times) != len(histograms):
@@ -286,6 +337,12 @@ def extract_visual(
         )
     if not histograms:
         raise CorruptMediaError("ffmpeg produced no visual frames")
+    if any(not math.isfinite(value) for value in times) or any(
+        right <= left for left, right in pairwise(times)
+    ):
+        raise CorruptMediaError("ffmpeg produced invalid sample timestamps")
+    if times[-1] >= max_seconds:
+        raise AnalysisLimitError("media exceeds the sampled video timestamp limit")
     return {
         "times": np.asarray(times, dtype=np.float64),
         "hists": np.vstack(histograms).astype(np.float32),
@@ -295,32 +352,40 @@ def extract_visual(
 
 
 def extract_audio_features(
-    video: Path,
+    video: MediaInput | Path,
     ffmpeg: str,
     params: DetectorParams,
+    audio_stream: dict[str, object],
     *,
     deadline: float | None,
     cancel_event: threading.Event | None,
+    max_seconds: int = MAX_MEDIA_SECONDS,
+    mov: bool = False,
 ) -> tuple[NDArray[np.float64], NDArray[np.float32]]:
     command = [
         ffmpeg,
         "-hide_banner",
         "-nostdin",
         "-loglevel",
-        "error",
+        "level+warning",
+        "-xerror",
+        "-max_alloc",
+        str(MAX_ALLOCATION),
         "-threads",
         str(AUDIO_THREADS),
-        "-i",
-        _input_argument(video),
+        *input_args(video, mov=mov),
         "-map",
-        "0:a:0",
+        _stream_map(audio_stream),
+        "-vn",
+        "-sn",
+        "-dn",
         "-ac",
         "1",
         "-ar",
         str(params.audio_sample_rate),
         "-f",
         "f32le",
-        "-",
+        "pipe:1",
     ]
     reducer = PcmFeatureReducer(
         params.audio_sample_rate,
@@ -328,26 +393,39 @@ def extract_audio_features(
         params.audio_hop_s,
     )
     pending = bytearray()
+    received = 0
 
     def on_chunk(block: bytes) -> None:
-        nonlocal pending
+        nonlocal received
+        received += len(block)
+        if received > max_seconds * params.audio_sample_rate * 4:
+            raise AnalysisLimitError("media exceeds the decoded audio sample limit")
         pending.extend(block)
         usable = len(pending) - (len(pending) % 4)
         if usable <= 0:
             return
-        samples = np.frombuffer(bytes(pending[:usable]), dtype=np.float32).copy()
+        samples = np.frombuffer(bytes(pending[:usable]), dtype="<f4")
         del pending[:usable]
-        reducer.extend(samples)
+        if not np.isfinite(samples).all():
+            raise CorruptMediaError("ffmpeg produced non-finite audio samples")
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                reducer.extend(samples)
+        except FloatingPointError as exc:
+            raise CorruptMediaError("decoded audio exceeded the feature calculation range") from exc
 
     code, stderr = stream_chunks(
         command,
         on_chunk=on_chunk,
         deadline=deadline,
         cancel_event=cancel_event,
+        pass_fds=video.pass_fds if isinstance(video, MediaInput) else (),
     )
-    if code != 0:
-        tail = stderr.decode("utf-8", "replace")[-2000:]
-        raise FFmpegFailedError(f"ffmpeg audio extraction failed\n{tail}".rstrip())
+    text = stderr.decode("utf-8", "replace")
+    if code != 0 or _DECODE_ERRORS.search(text):
+        raise FFmpegFailedError(f"ffmpeg audio extraction failed\n{text[-2000:]}".rstrip())
+    if pending or not received:
+        raise CorruptMediaError("ffmpeg produced empty or incomplete audio samples")
     # An empty feature matrix means the track was shorter than one window.
     # The caller keeps the picture and treats the audio as unavailable.
     return reducer.finish()
@@ -359,6 +437,7 @@ def run_bounded(
     deadline: float | None,
     cancel_event: threading.Event | None,
     timeout_s: float | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, bytes, bytes]:
     """Run ``command`` and return ``(code, stdout, stderr)``.
 
@@ -371,24 +450,26 @@ def run_bounded(
     monitor: _StopMonitor | None = None
     out_thread: threading.Thread | None = None
     err_thread: threading.Thread | None = None
-    out_parts: list[bytes] = []
-    err_parts: list[bytes] = []
+    output_failed = threading.Event()
+    stdout = _Capture(_CAPTURE_BYTES, "tool output", output_failed)
+    stderr = _Capture(_CAPTURE_BYTES, "tool diagnostics", output_failed)
     try:
-        process = _popen(command)
-        monitor = _StopMonitor(process, effective, cancel_event)
-        out_thread = threading.Thread(target=_drain, args=(process.stdout, out_parts), daemon=True)
-        err_thread = threading.Thread(target=_drain, args=(process.stderr, err_parts), daemon=True)
+        process = _popen(command, pass_fds)
+        monitor = _StopMonitor(process, effective, cancel_event, output_failed)
+        out_thread = threading.Thread(target=stdout.read, args=(process.stdout,), daemon=True)
+        err_thread = threading.Thread(target=stderr.read, args=(process.stderr,), daemon=True)
         out_thread.start()
         err_thread.start()
-        _wait(process, effective, cancel_event)
+        _wait(process, effective, cancel_event, output_failed)
     finally:
         if process is not None:
             _cleanup(process, monitor, out_thread, err_thread)
     assert process is not None
+    _raise_if_stopped(effective, cancel_event)
     return (
         int(process.returncode if process.returncode is not None else -1),
-        b"".join(out_parts),
-        b"".join(err_parts),
+        stdout.output(),
+        stderr.output(),
     )
 
 
@@ -399,6 +480,7 @@ def stream_fixed_frames(
     on_frame: Callable[[bytes], None],
     deadline: float | None,
     cancel_event: threading.Event | None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, bytes]:
     """Read fixed-size stdout frames. Stderr is captured for ``showinfo`` timestamps."""
 
@@ -407,7 +489,7 @@ def stream_fixed_frames(
             raise FFmpegFailedError("ffmpeg reader returned an unexpected frame")
         on_frame(item)
 
-    return _stream(command, deadline, cancel_event, _read_frames, on_item, frame_bytes)
+    return _stream(command, deadline, cancel_event, _read_frames, on_item, frame_bytes, pass_fds)
 
 
 def stream_chunks(
@@ -416,19 +498,27 @@ def stream_chunks(
     on_chunk: Callable[[bytes], None],
     deadline: float | None,
     cancel_event: threading.Event | None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, bytes]:
     def on_item(item: bytes) -> None:
         if item:
             on_chunk(item)
 
-    return _stream(command, deadline, cancel_event, _read_chunks, on_item, None)
+    return _stream(command, deadline, cancel_event, _read_chunks, on_item, None, pass_fds)
 
 
 def _pts_times(stderr: str) -> list[float]:
-    import re
-
-    pattern = re.compile(r"\bn:\s*(\d+)\s+pts:\s*\d+\s+pts_time:([0-9]+(?:\.[0-9]+)?)")
-    return [float(match.group(2)) for match in pattern.finditer(stderr)]
+    pattern = re.compile(
+        r"^\[Parsed_showinfo_\d+ .*?\].*?\bn:\s*(\d+)\s+pts:\s*\d+\s+"
+        r"pts_time:\s*([0-9.eE+-]+)(?=\s|$)",
+        re.MULTILINE,
+    )
+    times: list[float] = []
+    for match in pattern.finditer(stderr):
+        if int(match.group(1)) != len(times):
+            raise CorruptMediaError("ffmpeg sample sequence was interrupted")
+        times.append(float(match.group(2)))
+    return times
 
 
 def _deadline(deadline: float | None, timeout_s: float | None) -> float | None:
@@ -439,11 +529,6 @@ def _deadline(deadline: float | None, timeout_s: float | None) -> float | None:
         if deadline is None or sooner < deadline:
             return sooner
     return deadline
-
-
-def _input_argument(video: Path) -> str:
-    """Absolute path, so a relative name such as ``-dash.mp4`` is not an option."""
-    return str(video.resolve())
 
 
 def _attached_picture(stream: dict[str, object]) -> bool:
@@ -461,11 +546,14 @@ def _stream_map(stream: dict[str, object]) -> str:
     """
     index = stream.get("index")
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
-        raise CorruptMediaError("selected video stream has no index")
+        raise CorruptMediaError("selected stream has no valid index")
     return f"0:{index}"
 
 
-def _popen(command: list[str]) -> subprocess.Popen[bytes]:
+def _popen(command: list[str], pass_fds: tuple[int, ...] = ()) -> subprocess.Popen[bytes]:
+    env = os.environ.copy()
+    env.pop("FFREPORT", None)
+    env["AV_LOG_FORCE_NOCOLOR"] = "1"
     try:
         if sys.platform == "win32":
             return WindowsOwnedProcess(
@@ -474,7 +562,24 @@ def _popen(command: list[str]) -> subprocess.Popen[bytes]:
                 stderr=subprocess.PIPE,
                 stdin=subprocess.DEVNULL,
                 bufsize=0,
+                env=env,
             )
+        if sys.platform == "linux":
+            executable = shutil.which(command[0])
+            if executable is None:
+                raise FFmpegNotFoundError(f"executable not found: {command[0]}")
+            # Set the limit in a fresh interpreter, then exec in the same process
+            # group. preexec_fn is unsafe in a multithreaded worker.
+            command = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                _LINUX_EXEC,
+                str(PROCESS_MEMORY_BYTES),
+                executable,
+                *command[1:],
+            ]
         return subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -482,6 +587,8 @@ def _popen(command: list[str]) -> subprocess.Popen[bytes]:
             stdin=subprocess.DEVNULL,
             bufsize=0,
             start_new_session=True,
+            pass_fds=pass_fds,
+            env=env,
         )
     except FileNotFoundError as exc:
         raise FFmpegNotFoundError(f"executable not found: {command[0]}") from exc
@@ -496,6 +603,7 @@ def _stream(
     reader: Callable[..., None],
     on_item: Callable[[bytes], None],
     frame_bytes: int | None,
+    pass_fds: tuple[int, ...],
 ) -> tuple[int, bytes]:
     _raise_if_stopped(deadline, cancel_event)
     stop = threading.Event()
@@ -503,10 +611,11 @@ def _stream(
     monitor: _StopMonitor | None = None
     out_thread: threading.Thread | None = None
     err_thread: threading.Thread | None = None
-    err_parts: list[bytes] = []
+    output_failed = threading.Event()
+    stderr = _Capture(_DIAGNOSTIC_BYTES, "tool diagnostics", output_failed)
     try:
-        process = _popen(command)
-        monitor = _StopMonitor(process, deadline, cancel_event)
+        process = _popen(command, pass_fds)
+        monitor = _StopMonitor(process, deadline, cancel_event, output_failed)
         items: queue.Queue[object] = queue.Queue(maxsize=_STREAM_QUEUE)
         assert process.stdout is not None
         assert process.stderr is not None
@@ -520,16 +629,17 @@ def _stream(
                 args=(process.stdout, frame_bytes, items, stop),
                 daemon=True,
             )
-        err_thread = threading.Thread(target=_drain, args=(process.stderr, err_parts), daemon=True)
+        err_thread = threading.Thread(target=stderr.read, args=(process.stderr,), daemon=True)
         out_thread.start()
         err_thread.start()
-        _consume(process, items, out_thread, deadline, cancel_event, on_item)
+        _consume(process, items, out_thread, deadline, cancel_event, on_item, output_failed)
     finally:
         stop.set()
         if process is not None:
             _cleanup(process, monitor, out_thread, err_thread)
     assert process is not None
-    return int(process.returncode if process.returncode is not None else -1), b"".join(err_parts)
+    _raise_if_stopped(deadline, cancel_event)
+    return int(process.returncode if process.returncode is not None else -1), stderr.output()
 
 
 def _consume(
@@ -539,15 +649,23 @@ def _consume(
     deadline: float | None,
     cancel_event: threading.Event | None,
     on_item: Callable[[bytes], None],
+    output_failed: threading.Event,
 ) -> None:
-    while True:
+    while not output_failed.is_set():
         try:
             item = items.get(timeout=_POLL_S)
         except queue.Empty:
             _raise_if_stopped(deadline, cancel_event, process)
-            if process.poll() is not None and not reader.is_alive():
+            if output_failed.is_set():
                 break
-            continue
+            if reader.is_alive():
+                continue
+            # The reader can publish its last item between the timed read and
+            # the liveness check. With the reader done, a second read is final.
+            try:
+                item = items.get_nowait()
+            except queue.Empty as exc:
+                raise FFmpegFailedError("ffmpeg reader stopped before reporting EOF") from exc
         # A kill unblocks the reader with an error. Prefer the deadline or cancel.
         _raise_if_stopped(deadline, cancel_event, process)
         if item is None:
@@ -558,7 +676,7 @@ def _consume(
             raise FFmpegFailedError("ffmpeg reader returned an unexpected frame")
         on_item(item)
     _raise_if_stopped(deadline, cancel_event, process)
-    _wait(process, deadline, cancel_event)
+    _wait(process, deadline, cancel_event, output_failed)
 
 
 def _offer(items: queue.Queue[object], item: object, stop: threading.Event) -> None:
@@ -571,17 +689,33 @@ def _offer(items: queue.Queue[object], item: object, stop: threading.Event) -> N
             continue
 
 
-def _drain(stream: object, parts: list[bytes]) -> None:
-    if stream is None or not hasattr(stream, "read"):
-        return
-    try:
-        while True:
-            block = cast(BinaryIO, stream).read(1 << 16)
-            if not block:
-                break
-            parts.append(block)
-    except Exception:
-        return
+class _Capture:
+    def __init__(self, limit: int, name: str, failed: threading.Event) -> None:
+        self.limit = limit
+        self.name = name
+        self.failed = failed
+        self.data = bytearray()
+        self.error: Exception | None = None
+        self.eof = False
+
+    def read(self, stream: BinaryIO | None) -> None:
+        assert stream is not None
+        try:
+            while block := stream.read(1 << 16):
+                if len(self.data) + len(block) > self.limit:
+                    raise AnalysisLimitError(f"{self.name} exceeded the byte limit")
+                self.data.extend(block)
+            self.eof = True
+        except Exception as exc:
+            self.error = exc
+            self.failed.set()
+
+    def output(self) -> bytes:
+        if isinstance(self.error, AnalysisLimitError):
+            raise self.error
+        if self.error is not None or not self.eof:
+            raise FFmpegFailedError(f"could not read complete {self.name}") from self.error
+        return bytes(self.data)
 
 
 def _read_frames(
@@ -601,8 +735,11 @@ def _read_frames(
             buffer = bytes(pieces)
             if stop.is_set():
                 return
-            if len(buffer) < frame_bytes:
+            if not buffer:
                 _offer(frames, None, stop)
+                return
+            if len(buffer) < frame_bytes:
+                _offer(frames, CorruptMediaError("ffmpeg produced an incomplete frame"), stop)
                 return
             _offer(frames, buffer, stop)
     except Exception as exc:
@@ -624,12 +761,22 @@ def _read_chunks(stream: object, chunks: queue.Queue[object], stop: threading.Ev
 
 
 def _wait(
-    process: subprocess.Popen[bytes], deadline: float | None, cancel_event: threading.Event | None
+    process: subprocess.Popen[bytes],
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    output_failed: threading.Event,
 ) -> None:
-    while process.poll() is None:
+    while not output_failed.is_set() and not _exited(process):
         _raise_if_stopped(deadline, cancel_event, process)
         time.sleep(_POLL_S)
     _raise_if_stopped(deadline, cancel_event, process)
+
+
+def _exited(process: subprocess.Popen[bytes]) -> bool:
+    if sys.platform == "linux":
+        # Leave the leader's PID reserved until cleanup signals its process group.
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    return process.poll() is not None
 
 
 def _raise_if_stopped(

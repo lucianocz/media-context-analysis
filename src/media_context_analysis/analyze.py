@@ -9,13 +9,12 @@ from typing import cast
 import numpy as np
 from numpy.typing import NDArray
 
+from media_context_analysis._input import MediaInput, open_handle, open_path
 from media_context_analysis._version import DETECTOR_BASELINE, SCHEMA_VERSION, __version__
 from media_context_analysis.errors import (
     AnalysisCancelledError,
     AnalysisTimeoutError,
-    CorruptMediaError,
     MediaContextAnalysisError,
-    MediaNotFoundError,
 )
 from media_context_analysis.ffmpeg import (
     AUDIO_THREADS,
@@ -38,7 +37,7 @@ from media_context_analysis.models import (
     VisualEvent,
     scores_from_detection,
 )
-from media_context_analysis.options import AnalysisOptions
+from media_context_analysis.options import DEFAULT_TIMEOUT_S, AnalysisOptions
 from media_context_analysis.params import DetectorParams
 from media_context_analysis.pipeline import DetectorRun, run_detector
 from media_context_analysis.timestamps import choose_representatives
@@ -59,48 +58,78 @@ def analyze(path: str | Path, options: AnalysisOptions | None = None) -> Analysi
     """
     settings = options or AnalysisOptions()
     settings.validate()
-    source = Path(path)
-    if not source.exists() or not source.is_file():
-        raise MediaNotFoundError(f"media file not found: {source}")
-    if source.stat().st_size <= 0:
-        raise CorruptMediaError(f"media file is empty: {source.name}")
-    deadline = None if settings.timeout_s is None else time.monotonic() + settings.timeout_s
-    _raise_if_cancelled(settings)
+    deadline = _analysis_deadline(settings)
+    with open_path(Path(path)) as source:
+        return _analyze(source, settings, deadline)
+
+
+def analyze_fd(fd: int, options: AnalysisOptions | None = None) -> AnalysisResult:
+    """Analyze the regular file pinned by a read-only Linux descriptor.
+
+    The caller validates the file's authority and keeps the descriptor open
+    for the call. Analysis leaves the caller's descriptor and offset intact.
+    """
+    settings = options or AnalysisOptions()
+    settings.validate()
+    deadline = _analysis_deadline(settings)
+    with open_handle(fd) as source:
+        return _analyze(source, settings, deadline)
+
+
+def _analysis_deadline(settings: AnalysisOptions) -> float:
+    return time.monotonic() + min(settings.timeout_s or DEFAULT_TIMEOUT_S, DEFAULT_TIMEOUT_S)
+
+
+def _analyze(source: MediaInput, settings: AnalysisOptions, deadline: float) -> AnalysisResult:
+    _check_running(settings, deadline)
     ffmpeg = resolve_tool(settings.ffmpeg, "ffmpeg")
     ffprobe = resolve_tool(settings.ffprobe, "ffprobe")
     ffmpeg_version = tool_version(ffmpeg, deadline=deadline, cancel_event=settings.cancel_event)
     ffprobe_version = tool_version(ffprobe, deadline=deadline, cancel_event=settings.cancel_event)
-    _raise_if_cancelled(settings)
+    _check_running(settings, deadline)
+    source.check_unchanged()
     probed = probe_file(source, ffprobe, deadline=deadline, cancel_event=settings.cancel_event)
     video_stream, audio_stream, _subtitle_count = media_streams(
-        probed, video_stream_index=settings.video_stream_index
+        probed,
+        video_stream_index=settings.video_stream_index,
+        audio_stream_index=settings.audio_stream_index,
     )
+    source.check_unchanged()
+    format_info = probed.get("format")
+    mov = isinstance(format_info, dict) and "mov" in str(format_info.get("format_name")).split(",")
     params = DetectorParams()
-    _raise_if_cancelled(settings)
+    _check_running(settings, deadline)
     visual = extract_visual(
         source,
         ffmpeg,
         params,
         video_stream,
         video_threads=settings.video_threads,
+        max_seconds=settings.max_media_seconds,
+        mov=mov,
         deadline=deadline,
         cancel_event=settings.cancel_event,
     )
     audio_times: NDArray[np.floating] | None = None
     audio_features: NDArray[np.floating] | None = None
+    source.check_unchanged()
     if audio_stream is not None:
-        _raise_if_cancelled(settings)
+        _check_running(settings, deadline)
         audio_times, audio_features = extract_audio_features(
             source,
             ffmpeg,
             params,
+            audio_stream,
+            max_seconds=settings.max_media_seconds,
+            mov=mov,
             deadline=deadline,
             cancel_event=settings.cancel_event,
         )
         if audio_features.size == 0:
             audio_times = None
             audio_features = None
-    _raise_if_cancelled(settings)
+    source.check_unchanged()
+    _check_running(settings, deadline)
     run = run_detector(
         cast(NDArray[np.floating], visual["times"]),
         cast(NDArray[np.floating], visual["hists"]),
@@ -111,21 +140,23 @@ def analyze(path: str | Path, options: AnalysisOptions | None = None) -> Analysi
         audio_features,
         params,
     )
+    _check_running(settings, deadline)
     result = _assemble(
         video_stream,
+        audio_stream,
         run,
         settings,
         ffmpeg_version,
         ffprobe_version,
     )
-    _raise_if_cancelled(settings)
-    if deadline is not None and time.monotonic() > deadline:
-        raise AnalysisTimeoutError("analysis timed out")
+    source.check_unchanged()
+    _check_running(settings, deadline)
     return result
 
 
 def _assemble(
     video_stream: dict[str, object],
+    audio_stream: dict[str, object] | None,
     run: DetectorRun,
     settings: AnalysisOptions,
     ffmpeg_version: str | None,
@@ -141,7 +172,12 @@ def _assemble(
     return AnalysisResult(
         schema_version=SCHEMA_VERSION,
         provenance=_provenance(
-            run, settings, int(cast(int, video_stream["index"])), ffmpeg_version, ffprobe_version
+            run,
+            settings,
+            cast(int, video_stream["index"]),
+            None if audio_stream is None else cast(int, audio_stream["index"]),
+            ffmpeg_version,
+            ffprobe_version,
         ),
         timeline=timeline,
         groups=groups,
@@ -248,6 +284,7 @@ def _provenance(
     run: DetectorRun,
     settings: AnalysisOptions,
     video_stream_index: int,
+    audio_stream_index: int | None,
     ffmpeg_version: str | None,
     ffprobe_version: str | None,
 ) -> Provenance:
@@ -262,6 +299,7 @@ def _provenance(
         ffmpeg_version=ffmpeg_version,
         ffprobe_version=ffprobe_version,
         video_stream_index=video_stream_index,
+        audio_stream_index=audio_stream_index,
         video_threads=settings.video_threads,
         audio_threads=AUDIO_THREADS,
         visual_filter=visual_filter(run.params),
@@ -280,6 +318,8 @@ def _event_rows(value: object, label: str) -> list[dict[str, object]]:
     return rows
 
 
-def _raise_if_cancelled(settings: AnalysisOptions) -> None:
+def _check_running(settings: AnalysisOptions, deadline: float) -> None:
     if settings.cancel_event is not None and settings.cancel_event.is_set():
         raise AnalysisCancelledError("analysis cancelled")
+    if time.monotonic() > deadline:
+        raise AnalysisTimeoutError("analysis timed out")

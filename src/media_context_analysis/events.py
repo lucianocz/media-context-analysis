@@ -13,9 +13,7 @@ No event forces a translation segment. Subtitles are not read. Reference
 annotations are not read. Character, place, emotion, and flashback labels
 are not assigned.
 
-Adapted from narrative-context-segmentation ``agent_events.py`` at commit
-68cc838a008ad279752bcf598e2039fcabac8be0. Representative timestamps are chosen
-later and do not change ``time_s``.
+Representative timestamps are chosen later and leave ``time_s`` intact.
 """
 
 from __future__ import annotations

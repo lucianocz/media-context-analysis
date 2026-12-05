@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import os
 import subprocess
 import threading
 from ctypes import wintypes as wt
 from typing import Any
+
+PROCESS_MEMORY_BYTES = 2 * 1024**3
 
 _jobs: set[WindowsOwnedProcess] = set()
 _lock = threading.Lock()
@@ -183,7 +186,8 @@ class WindowsOwnedProcess(subprocess.Popen[bytes]):
         initialized = False
         try:
             limits = _ExtendedLimit()
-            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            limits.basic.flags = 0x2000 | 0x0200  # KILL_ON_JOB_CLOSE | JOB_MEMORY
+            limits.job_memory = PROCESS_MEMORY_BYTES
             _check(
                 kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
             )
@@ -210,6 +214,10 @@ class WindowsOwnedProcess(subprocess.Popen[bytes]):
             startup.attributes = ctypes.cast(attributes, ctypes.c_void_p)
             info = _ProcessInfo()
             line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+            env = dict(os.environ) if args[6] is None else args[6]
+            environment = ctypes.create_unicode_buffer(
+                "\0".join(f"{key}={value}" for key, value in sorted(env.items())) + "\0"
+            )
             _check(
                 kernel.CreateProcessW(
                     None,
@@ -217,8 +225,8 @@ class WindowsOwnedProcess(subprocess.Popen[bytes]):
                     None,
                     None,
                     True,
-                    0x08000000 | 0x00080000,
-                    None,
+                    0x08000000 | 0x00080000 | 0x00000400,  # UNICODE_ENVIRONMENT
+                    ctypes.cast(environment, ctypes.c_void_p),
                     None,
                     ctypes.byref(startup),
                     ctypes.byref(info),

@@ -271,6 +271,21 @@ def test_effective_stream_index_is_required_and_non_negative(index: object) -> N
         AnalysisResult.from_dict(payload)
 
 
+def test_audio_provenance_round_trips_and_accepts_legacy_documents() -> None:
+    payload = _result().to_dict()
+    provenance = payload["provenance"]
+    assert isinstance(provenance, dict)
+    provenance.pop("audio_stream_index")
+    assert AnalysisResult.from_dict(payload).provenance.audio_stream_index is None
+    payload["schema_version"] = "2.1.0"
+    provenance["audio_stream_index"] = 2
+    assert AnalysisResult.from_dict(payload).to_dict() == payload
+    for bad_index in (-1, True, "2", 2.5):
+        provenance["audio_stream_index"] = bad_index
+        with pytest.raises(ValueError, match="audio_stream_index"):
+            AnalysisResult.from_dict(payload)
+
+
 def test_cli_serializes_canonical_result(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -5,13 +5,15 @@ It does not extract images, read subtitles, or open a translation segment.
 """
 
 from media_context_analysis._version import SCHEMA_VERSION, __version__
-from media_context_analysis.analyze import analyze
+from media_context_analysis.analyze import analyze, analyze_fd
 from media_context_analysis.errors import (
     AnalysisCancelledError,
+    AnalysisLimitError,
     AnalysisTimeoutError,
     CorruptMediaError,
     FFmpegFailedError,
     FFmpegNotFoundError,
+    InvalidMediaHandleError,
     InvalidOptionsError,
     MediaContextAnalysisError,
     MediaNotFoundError,
@@ -32,6 +34,7 @@ from media_context_analysis.options import AnalysisOptions
 __all__ = [
     "SCHEMA_VERSION",
     "AnalysisCancelledError",
+    "AnalysisLimitError",
     "AnalysisOptions",
     "AnalysisResult",
     "AnalysisTimeoutError",
@@ -42,6 +45,7 @@ __all__ = [
     "EventScores",
     "FFmpegFailedError",
     "FFmpegNotFoundError",
+    "InvalidMediaHandleError",
     "InvalidOptionsError",
     "MediaContextAnalysisError",
     "MediaNotFoundError",
@@ -51,4 +55,5 @@ __all__ = [
     "VisualEvent",
     "__version__",
     "analyze",
+    "analyze_fd",
 ]

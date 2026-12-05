@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Add `analyze_fd` for Linux callers with a validated, read-only descriptor. FFprobe and both decoders use the pinned file after its path is renamed, unlinked, or replaced.
+- Add explicit audio stream selection by absolute FFprobe index. Schema `2.1.0` adds the effective audio stream index to provenance and reads schema `2.0.0` documents.
+- Restrict analysis to self-contained local media in supported containers. Apply input, decode, diagnostic, time, and subprocess memory limits. `timeout_s=None` now uses the 1800-second ceiling.
+- Fail analysis when a stream ends with a partial frame or the reader exits without reporting EOF.
+- Retain the detector thresholds, event categories, and representative timestamp rules.
+
 ## 0.2.0 - 2026-11-12
 
 - Breaking: JSON schema `2.0.0` removes `media` and the `MediaMetadata` model. Results contain only schema version, provenance, timeline, groups, and diagnostics.
